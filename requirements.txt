@@ -9,3 +9,6 @@ gTTS>=2.5.4
 graphviz>=0.20.3
 youtube-transcript-api>=0.6.3
 Pillow>=10.4.0
+moviepy>=1.0.3,<2.0.0
+imageio-ffmpeg>=0.5.1
+SpeechRecognition>=3.11.0
