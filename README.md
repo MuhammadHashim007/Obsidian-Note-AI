@@ -25,12 +25,13 @@ Built with **Streamlit** and powered by **OpenRouter**.
 
 ## 🚀 Deploy on Streamlit Community Cloud (Step-by-Step)
 
-1. **Create a GitHub Repository:**
-   * Go to [github.com](https://github.com) and create a new public or private repository (e.g., `nexusnote-ai`).
-   * Upload these three files into the root of your repository:
-     * `app.py`
-     * `requirements.txt`
-     * `README.md`
+**NexusNote AI** is a high-contrast, mobile-responsive AI research workspace modeled after Google NotebookLM—upgraded with **Folders & Tags**, **YouTube Transcripts**, **Handwritten Note Vision OCR**, **Deep Topic Research**, **Interactive Audio Podcasts**, **PowerPoint `.pptx` Export**, **Contradiction Detection**, and **JSON Workspace Backup**.
+
+## Repository Structure
+* `.streamlit/config.toml` — Enforces native dark theme & high-contrast bright typography.
+* `app.py` — Complete Streamlit application powered by OpenRouter.
+* `requirements.txt` — Python dependencies.
+* `README.md` — Documentation.
 
 2. **Add Your OpenRouter API Key:**
    * Open `app.py` and replace `sk-or-v1-PASTE-YOUR-OPENROUTER-KEY-HERE` on line 24 with your actual OpenRouter API key from [openrouter.ai/keys](https://openrouter.ai/keys).
