@@ -3,17 +3,21 @@ import io
 import json
 import os
 import re
+import tempfile
+import textwrap
 import uuid
 from datetime import datetime
 from urllib.parse import parse_qs, urlparse
 
 import requests
+import speech_recognition as sr
 import streamlit as st
 from bs4 import BeautifulSoup
 from docx import Document
 from gtts import gTTS
+from moviepy.editor import AudioFileClip, ImageClip, concatenate_videoclips
 from openai import OpenAI
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from pptx import Presentation
 from pptx.util import Pt
 from pypdf import PdfReader
@@ -68,17 +72,13 @@ CUSTOM_CSS = """
     --card-bg: rgba(17, 25, 40, 0.85);
     --card-border: rgba(99, 102, 241, 0.38);
     --text-bright: #f8fafc;
-    --text-soft: #e2e8f0;
-    --text-muted: #cbd5e1;
 }
 
-/* Force bright, crisp text across ALL Streamlit widgets, labels, and markdown */
 html, body, .stApp, [class*="css"], p, span, div, label, li, h1, h2, h3, h4, h5, h6 {
     font-family: 'Inter', sans-serif;
     color: var(--text-bright) !important;
 }
 
-/* Keep dropdown popup menus readable */
 div[data-baseweb="select"] > div,
 div[data-baseweb="input"] > div,
 textarea, input {
@@ -98,7 +98,6 @@ ul[role="listbox"] li:hover {
     background-color: #1e293b !important;
 }
 
-/* File Uploader Dropzone Dark Contrast Fix */
 section[data-testid="stFileUploaderDropzone"] {
     background-color: rgba(15, 23, 42, 0.9) !important;
     border: 1.5px dashed #38bdf8 !important;
@@ -108,7 +107,6 @@ section[data-testid="stFileUploaderDropzone"] * {
     color: #f8fafc !important;
 }
 
-/* Expander Dark Contrast Fix */
 details[data-testid="stExpander"] {
     background-color: rgba(15, 23, 42, 0.85) !important;
     border: 1px solid rgba(129, 140, 248, 0.35) !important;
@@ -119,7 +117,6 @@ details[data-testid="stExpander"] summary * {
     color: #f8fafc !important;
 }
 
-/* Animated Ambient Background */
 .stApp {
     background: radial-gradient(circle at 15% 15%, rgba(99, 102, 241, 0.16), transparent 35%),
                 radial-gradient(circle at 85% 20%, rgba(6, 182, 212, 0.14), transparent 35%),
@@ -246,7 +243,6 @@ header[data-testid="stHeader"] {background: transparent;}
     color: #ffffff !important;
 }
 
-/* Styled Tabs with High Contrast */
 .stTabs [data-baseweb="tab-list"] {
     gap: 0.4rem;
     background: rgba(15, 23, 42, 0.88);
@@ -272,7 +268,6 @@ header[data-testid="stHeader"] {background: transparent;}
     box-shadow: 0 4px 14px rgba(79, 70, 229, 0.45);
 }
 
-/* Buttons */
 .stButton > button, .stDownloadButton > button {
     border-radius: 11px;
     font-weight: 600;
@@ -295,7 +290,6 @@ code {
     border-radius: 6px;
 }
 
-/* Mobile Responsive Breakpoints */
 @media (max-width: 768px) {
     .block-container {
         padding-top: 0.9rem !important;
@@ -382,7 +376,7 @@ def init_state():
 init_state()
 
 # ==============================================================================
-# 4. DOCUMENT, YOUTUBE, VISION OCR & OPENROUTER HELPERS
+# 4. PARSING, VOICE TRANSCRIPTION, INFOGRAPHIC & VIDEO GENERATORS
 # ==============================================================================
 def get_openrouter_client():
     api_key = get_api_key()
@@ -396,6 +390,18 @@ def get_openrouter_client():
             "X-Title": "NexusNote AI Workspace",
         },
     )
+
+
+def transcribe_mic_audio(audio_bytes: bytes) -> str:
+    recognizer = sr.Recognizer()
+    try:
+        with sr.AudioFile(io.BytesIO(audio_bytes)) as source:
+            audio_data = recognizer.record(source)
+        return recognizer.recognize_google(audio_data)
+    except sr.UnknownValueError:
+        return ""
+    except Exception as exc:
+        return f"[Voice recognition error: {exc}]"
 
 
 def extract_image_ocr(image_bytes: bytes, filename: str) -> str:
@@ -506,7 +512,7 @@ def call_openrouter(system_prompt: str, user_prompt: str, temperature: float = 0
     if not client:
         return (
             "⚠️ **OpenRouter API Key Missing:** Open `app.py` and paste your key into "
-            "`HARDCODED_OPENROUTER_API_KEY` (line 25), or set `OPENROUTER_API_KEY` in Streamlit Secrets."
+            "`HARDCODED_OPENROUTER_API_KEY` (line 28), or set `OPENROUTER_API_KEY` in Streamlit Secrets."
         )
 
     fallback_models = [
@@ -564,6 +570,167 @@ def clean_json_block(raw_text: str):
         return None
 
 
+def _get_font(size: int, bold: bool = False):
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "arialbd.ttf" if bold else "arial.ttf",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def create_infographic_png(info_data: dict, notebook_title: str) -> bytes:
+    W, H = 1080, 1480
+    img = Image.new("RGB", (W, H), color=(9, 14, 28))
+    draw = ImageDraw.Draw(img)
+
+    # Top accent bar & header card
+    draw.rectangle([0, 0, W, 14], fill=(56, 189, 248))
+    draw.rounded_rectangle([48, 44, W - 48, 250], radius=24, fill=(22, 33, 62), outline=(99, 102, 241), width=3)
+
+    title_font = _get_font(40, bold=True)
+    sub_font = _get_font(22, bold=False)
+    sec_title_font = _get_font(28, bold=True)
+    body_font = _get_font(21, bold=False)
+    badge_font = _get_font(18, bold=True)
+
+    main_title = str(info_data.get("headline", notebook_title))[:48]
+    subtitle = str(info_data.get("subtitle", "Visual Research Infographic • NexusNote AI"))[:75]
+
+    draw.text((80, 82), main_title, fill=(255, 255, 255), font=title_font)
+    draw.text((80, 145), subtitle, fill=(103, 232, 249), font=sub_font)
+    draw.text((80, 195), f"SOURCE-GROUNDED SYNTHESIS  •  {datetime.now().strftime('%Y-%m-%d')}", fill=(165, 180, 252), font=badge_font)
+
+    sections = info_data.get("sections", [])[:4]
+    accents = [(56, 189, 248), (129, 140, 248), (244, 114, 182), (52, 211, 153)]
+    y_cursor = 285
+    card_h = 265
+
+    for idx, sec in enumerate(sections):
+        accent = accents[idx % len(accents)]
+        draw.rounded_rectangle(
+            [48, y_cursor, W - 48, y_cursor + card_h],
+            radius=20,
+            fill=(17, 24, 39),
+            outline=accent,
+            width=3,
+        )
+        draw.rounded_rectangle([72, y_cursor + 24, 128, y_cursor + 74], radius=12, fill=accent)
+        draw.text((90, y_cursor + 34), f"0{idx + 1}", fill=(9, 14, 28), font=sec_title_font)
+
+        heading = str(sec.get("heading", f"Key Pillar {idx + 1}"))[:44]
+        draw.text((150, y_cursor + 32), heading, fill=(248, 250, 252), font=sec_title_font)
+
+        points = sec.get("points", [])[:3]
+        py = y_cursor + 92
+        for pt in points:
+            wrapped = textwrap.fill(f"• {pt}", width=66)
+            for line in wrapped.split("\n")[:2]:
+                draw.text((76, py), line, fill=(226, 232, 240), font=body_font)
+                py += 28
+            py += 6
+
+        y_cursor += card_h + 24
+
+    draw.text((48, H - 52), "Generated with NexusNote AI Studio", fill=(148, 163, 184), font=badge_font)
+
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    out.seek(0)
+    return out.getvalue()
+
+
+def create_video_overview_mp4(slides_data: list, deck_title: str) -> bytes:
+    W, H = 1280, 720
+    title_font = _get_font(44, bold=True)
+    sub_font = _get_font(26, bold=False)
+    bullet_font = _get_font(28, bold=False)
+    badge_font = _get_font(20, bold=True)
+
+    all_slides = [
+        {
+            "title": deck_title,
+            "bullets": ["AI Video Overview • Source-Grounded Briefing", "Synthesized by NexusNote AI Studio"],
+            "narration": f"Welcome to your AI Video Overview on {deck_title}. Let's walk through the key findings from your sources.",
+        }
+    ]
+    for sl in slides_data[:5]:
+        bullets = sl.get("bullets", [])[:3]
+        narration = f"{sl.get('title', '')}. " + " ".join(str(b) for b in bullets)
+        all_slides.append({"title": sl.get("title", "Key Insight"), "bullets": bullets, "narration": narration})
+
+    clips = []
+    temp_files = []
+    try:
+        for idx, item in enumerate(all_slides):
+            img = Image.new("RGB", (W, H), color=(9, 14, 28))
+            draw = ImageDraw.Draw(img)
+            draw.rectangle([0, 0, W, 12], fill=(56, 189, 248))
+            draw.rounded_rectangle([54, 48, W - 54, H - 54], radius=24, fill=(17, 25, 44), outline=(99, 102, 241), width=3)
+
+            draw.text((92, 82), f"SLIDE {idx + 1} OF {len(all_slides)}  •  NEXUSNOTE AI", fill=(56, 189, 248), font=badge_font)
+            s_title = textwrap.fill(str(item["title"]), width=38)
+            ty = 132
+            for tline in s_title.split("\n")[:2]:
+                draw.text((92, ty), tline, fill=(255, 255, 255), font=title_font)
+                ty += 54
+
+            draw.line([(92, ty + 14), (W - 92, ty + 14)], fill=(56, 189, 248), width=2)
+            by = ty + 46
+            for b in item["bullets"]:
+                wrapped = textwrap.fill(f"▸ {b}", width=58)
+                for bline in wrapped.split("\n")[:2]:
+                    draw.text((96, by), bline, fill=(226, 232, 240), font=bullet_font)
+                    by += 38
+                by += 16
+
+            img_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".png")
+            img.save(img_tmp.name, format="PNG")
+            img_tmp.close()
+            temp_files.append(img_tmp.name)
+
+            aud_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+            tts = gTTS(text=item["narration"][:600], lang="en", slow=False)
+            tts.save(aud_tmp.name)
+            aud_tmp.close()
+            temp_files.append(aud_tmp.name)
+
+            audio_clip = AudioFileClip(aud_tmp.name)
+            img_clip = ImageClip(img_tmp.name).set_duration(audio_clip.duration + 0.4).set_audio(audio_clip)
+            clips.append(img_clip)
+
+        final_video = concatenate_videoclips(clips, method="compose")
+        vid_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
+        vid_tmp.close()
+        temp_files.append(vid_tmp.name)
+
+        final_video.write_videofile(
+            vid_tmp.name,
+            fps=12,
+            codec="libx264",
+            audio_codec="aac",
+            logger=None,
+        )
+        final_video.close()
+        for c in clips:
+            c.close()
+
+        with open(vid_tmp.name, "rb") as f:
+            return f.read()
+    finally:
+        for p in temp_files:
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+
+
 def create_pptx_bytes(slides_data: list, deck_title: str) -> bytes:
     prs = Presentation()
     title_slide = prs.slides.add_slide(prs.slide_layouts[0])
@@ -608,13 +775,13 @@ st.markdown(
     <div class="hero-box">
         <div class="hero-title">🧠 NexusNote AI • Research & Study Studio</div>
         <div class="hero-sub">
-            Source-grounded AI synthesis with Folders, YouTube Transcripts, Vision OCR, Deep Research, Interactive Podcasts, Slide Decks & Study Lab.
+            Complete AI Research Workspace: YouTube Transcripts, Vision OCR, Voice Q&A, Video Overviews, Infographics, Slide Decks & Study Lab.
         </div>
         <div class="badge-row">
             <span class="pill-badge">📂 {active_nb['folder']}</span>
             <span class="pill-badge cyan">📘 {active_nb['title']}</span>
             <span class="pill-badge">📄 {active_count}/{len(active_nb['sources'])} Active Sources</span>
-            <span class="pill-badge cyan">⚡ OpenRouter Powered</span>
+            <span class="pill-badge cyan">⚡ 100% Free Stack</span>
         </div>
     </div>
     """,
@@ -678,7 +845,7 @@ active_nb = st.session_state.notebooks[st.session_state.active_nb_id]
 tab_sources, tab_chat, tab_studio, tab_study, tab_notes = st.tabs(
     [
         "📚 Sources & Folders",
-        "💬 Grounded Chat",
+        "💬 Voice & Chat",
         "🎬 AI Studio",
         "🎓 Study Lab",
         "📝 Notes & Backup",
@@ -846,7 +1013,7 @@ with tab_sources:
                     st.text(src["content"][:1500] + ("..." if len(src["content"]) > 1500 else ""))
 
 # ------------------------------------------------------------------------------
-# TAB 2: SOURCE-GROUNDED CHAT & GLOBAL CROSS-NOTEBOOK SEARCH
+# TAB 2: VOICE + TEXT SOURCE-GROUNDED CHAT & GLOBAL SEARCH
 # ------------------------------------------------------------------------------
 with tab_chat:
     opt1, opt2, opt3 = st.columns([1.4, 1.4, 1.0])
@@ -870,6 +1037,17 @@ with tab_chat:
             active_nb["chat"] = []
             st.rerun()
 
+    # Voice Input Bar (Free Microphone Recording)
+    mic_audio = st.audio_input("🎙️ Speak a question (or type below)")
+    voice_prompt = ""
+    if mic_audio is not None:
+        audio_bytes = mic_audio.getvalue()
+        audio_hash = hash(audio_bytes)
+        if st.session_state.get("last_chat_audio_hash") != audio_hash:
+            st.session_state["last_chat_audio_hash"] = audio_hash
+            with st.spinner("Transcribing your voice..."):
+                voice_prompt = transcribe_mic_audio(audio_bytes)
+
     for msg_idx, msg in enumerate(active_nb["chat"]):
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
@@ -878,7 +1056,9 @@ with tab_chat:
                     active_nb["notes"] += f"\n\n### Pinned Insight ({datetime.now().strftime('%H:%M')})\n{msg['content']}\n"
                     st.toast("Pinned to Notes tab!")
 
-    user_query = st.chat_input("Ask anything grounded in your sources (e.g., Summarize key points with citations)...")
+    typed_query = st.chat_input("Ask anything grounded in your sources...")
+    user_query = voice_prompt if voice_prompt else typed_query
+
     if user_query:
         active_nb["chat"].append({"role": "user", "content": user_query})
         with st.chat_message("user"):
@@ -915,24 +1095,27 @@ with tab_chat:
         active_nb["chat"].append({"role": "assistant", "content": reply})
 
 # ------------------------------------------------------------------------------
-# TAB 3: AI STUDIO (INTERACTIVE PODCAST, PPTX, MIND MAP, REPORTS & FACT-CHECK)
+# TAB 3: AI STUDIO (PODCAST + VOICE Q&A, VIDEO MP4, INFOGRAPHIC, PPTX, MIND MAP)
 # ------------------------------------------------------------------------------
 with tab_studio:
     st.markdown(
-        '<div class="glass-card"><b>🎬 AI Content & Synthesis Studio</b> — Generate interactive audio podcasts, PowerPoint decks, mind maps, structured study guides, data tables, and contradiction matrices.</div>',
+        '<div class="glass-card"><b>🎬 AI Content & Multimedia Studio (100% Free)</b> — Generate Video Overviews (.mp4), Visual Infographics (.png), Interactive Podcasts, PowerPoint Decks (.pptx), Mind Maps & Fact-Check Matrices.</div>',
         unsafe_allow_html=True,
     )
 
-    s_col1, s_col2, s_col3 = st.columns(3)
+    s_col1, s_col2, s_col3, s_col4 = st.columns(4)
     with s_col1:
-        gen_podcast = st.button("🎙️ Audio Podcast Overview", use_container_width=True)
-        gen_mindmap = st.button("🕸️ Interactive Mind Map", use_container_width=True)
+        gen_podcast = st.button("🎙️ Audio Podcast", use_container_width=True)
+        gen_mindmap = st.button("🕸️ Mind Map", use_container_width=True)
     with s_col2:
-        gen_slides = st.button("📊 PowerPoint Deck (.pptx)", use_container_width=True)
-        gen_guide = st.button("📘 Study Guide & Briefing", use_container_width=True)
+        gen_video = st.button("🎥 Video Overview (.mp4)", use_container_width=True)
+        gen_guide = st.button("📘 Study Guide", use_container_width=True)
     with s_col3:
-        gen_table = st.button("📋 Structured Data Table", use_container_width=True)
-        gen_conflicts = st.button("⚖️ Contradiction Matrix", use_container_width=True)
+        gen_infographic = st.button("🖼️ Infographic (.png)", use_container_width=True)
+        gen_table = st.button("📋 Data Table", use_container_width=True)
+    with s_col4:
+        gen_slides = st.button("📊 Slide Deck (.pptx)", use_container_width=True)
+        gen_conflicts = st.button("⚖️ Fact-Check Matrix", use_container_width=True)
 
     context_data = build_active_context(active_nb)
 
@@ -951,6 +1134,38 @@ with tab_studio:
                     active_nb["studio"]["podcast_mp3"] = generate_mp3_bytes(script)
                 except Exception as audio_err:
                     active_nb["studio"]["podcast_audio_err"] = str(audio_err)
+
+    if gen_video:
+        if not context_data:
+            st.warning("Please activate at least one source first.")
+        else:
+            with st.spinner("Rendering AI Video Overview (.mp4 with slides + voiceover)..."):
+                raw_vslides = call_openrouter(
+                    'Generate 4 concise educational video slides from the sources. Return ONLY valid JSON: '
+                    '[{"title": "Slide Title", "bullets": ["Short point 1", "Short point 2"]}]',
+                    context_data,
+                )
+                v_parsed = clean_json_block(raw_vslides)
+                if v_parsed and isinstance(v_parsed, list):
+                    try:
+                        active_nb["studio"]["video_mp4"] = create_video_overview_mp4(v_parsed, active_nb["title"])
+                    except Exception as vid_err:
+                        st.error(f"Video rendering error: {vid_err}")
+
+    if gen_infographic:
+        if not context_data:
+            st.warning("Please activate at least one source first.")
+        else:
+            with st.spinner("Designing high-resolution visual infographic..."):
+                raw_info = call_openrouter(
+                    "Summarize the sources into a structured 4-section visual infographic. Return ONLY valid JSON: "
+                    '{"headline": "Main Title", "subtitle": "One-line summary", '
+                    '"sections": [{"heading": "Section 1", "points": ["Point A", "Point B"]}]}',
+                    context_data,
+                )
+                info_parsed = clean_json_block(raw_info)
+                if info_parsed and isinstance(info_parsed, dict):
+                    active_nb["studio"]["infographic_png"] = create_infographic_png(info_parsed, active_nb["title"])
 
     if gen_slides:
         if not context_data:
@@ -1018,8 +1233,29 @@ with tab_studio:
 
     # Render Saved Studio Outputs
     st.divider()
+
+    if "video_mp4" in active_nb["studio"]:
+        st.subheader("🎥 AI Video Overview")
+        st.video(active_nb["studio"]["video_mp4"])
+        st.download_button(
+            "⬇️ Download Video Overview (.mp4)",
+            data=active_nb["studio"]["video_mp4"],
+            file_name=f"{active_nb['title'].replace(' ', '_')}_overview.mp4",
+            mime="video/mp4",
+        )
+
+    if "infographic_png" in active_nb["studio"]:
+        st.subheader("🖼️ Visual Research Infographic")
+        st.image(active_nb["studio"]["infographic_png"], use_container_width=True)
+        st.download_button(
+            "⬇️ Download Infographic (.png)",
+            data=active_nb["studio"]["infographic_png"],
+            file_name=f"{active_nb['title'].replace(' ', '_')}_infographic.png",
+            mime="image/png",
+        )
+
     if "podcast_script" in active_nb["studio"]:
-        st.subheader("🎙️ Audio Overview (AI Podcast + Interactive Host Q&A)")
+        st.subheader("🎙️ Audio Overview (AI Podcast + Voice Host Interrupt)")
         if "podcast_mp3" in active_nb["studio"]:
             st.audio(active_nb["studio"]["podcast_mp3"], format="audio/mp3")
             st.download_button(
@@ -1029,21 +1265,31 @@ with tab_studio:
                 mime="audio/mp3",
             )
 
-        # Interactive Podcast Host Interrupt / Live Question
+        # Voice OR Text Host Interrupt
+        host_mic = st.audio_input("🎤 Speak to interrupt Alex & Maya")
+        spoken_host_q = ""
+        if host_mic is not None:
+            hb = host_mic.getvalue()
+            if st.session_state.get("last_host_audio") != hash(hb):
+                st.session_state["last_host_audio"] = hash(hb)
+                with st.spinner("Transcribing your voice question..."):
+                    spoken_host_q = transcribe_mic_audio(hb)
+
         p_q1, p_q2 = st.columns([3, 1])
         with p_q1:
-            host_q = st.text_input("✋ Interrupt the hosts & ask a live question:", placeholder="Hey Alex & Maya, can you clarify how micro-segmentation works?")
+            typed_host_q = st.text_input("✋ Or type your live question for the hosts:", placeholder="Hey Alex & Maya, can you explain that again?")
         with p_q2:
-            ask_hosts = st.button("🎤 Ask Hosts", use_container_width=True)
+            ask_hosts = st.button("🗣️ Ask Hosts", use_container_width=True)
 
-        if ask_hosts and host_q.strip() and context_data:
+        final_host_q = spoken_host_q if spoken_host_q else (typed_host_q if ask_hosts else "")
+        if final_host_q.strip() and context_data:
             with st.spinner("Alex & Maya are answering your question..."):
                 host_reply = call_openrouter(
                     "You are Alex and Maya, the two podcast hosts. The listener just interrupted the episode to ask a question. "
                     "Answer in a natural, conversational 2-host dialogue strictly grounded in the sources [S#]. Keep it ~150 words.",
-                    f"SOURCES:\n{context_data}\n\nLISTENER QUESTION:\n{host_q}",
+                    f"SOURCES:\n{context_data}\n\nLISTENER QUESTION:\n{final_host_q}",
                 )
-                active_nb["studio"]["host_qa_text"] = host_reply
+                active_nb["studio"]["host_qa_text"] = f"**You asked:** {final_host_q}\n\n{host_reply}"
                 try:
                     active_nb["studio"]["host_qa_mp3"] = generate_mp3_bytes(host_reply)
                 except Exception:
