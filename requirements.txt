@@ -7,3 +7,5 @@ beautifulsoup4>=4.12.3
 requests>=2.32.3
 gTTS>=2.5.4
 graphviz>=0.20.3
+youtube-transcript-api>=0.6.3
+Pillow>=10.4.0
